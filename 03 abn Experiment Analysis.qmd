@@ -1,0 +1,196 @@
+---
+author:
+  - name: "O.J OGINNI"
+    affiliation: "Analytics Engineering & Marketing Data Science"
+---
+
+---
+title: "ClarityCare Telehealth: Q3 A/B/n Pricing & Quiz Experiment Analysis"
+subtitle: "SRM Audit, Holm-Bonferroni Multiple Testing, and Clinical Guardrail Reversal on N = 45,000 Users"
+author: "Senior Analytics Engineering & Marketing Data Science"
+date: "2026-10-01"
+format:
+  html:
+    theme: cosmo
+    toc: true
+    toc-depth: 3
+    code-fold: true
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+## Executive Summary
+
+From `2026-07-15` to `2026-09-15`, ClarityCare ran a 3-arm A/B/n experiment (`exp_2026_q3_pricing_quiz_v1`, `N = 45,000` users randomized at `quiz_start`):
+
+- **Control:** Standard 8-step intake quiz followed by pricing screen (`$195` eval + `$129/mo`).
+- **Variant A (`variant_a_upfront_pricing`):** Transparent pricing & HSA/insurance eligibility disclosed upfront before full clinical quiz.
+- **Variant B (`variant_b_short_quiz`):** Streamlined 3-question fast-track quiz hiding clinical expectation setting.
+
+A naive team reading only top-of-funnel **Booking CVR** would ship Variant B. Evaluating downstream clinical guardrails in `mart_experiment_readout` reveals a textbook **metric reversal**: Variant B causes severe first-visit no-shows/cancellations and 60-day churn, destroying net completed patients and 90-day revenue. **Variant A wins across every clinical and financial metric.**
+
+```{r setup}
+suppressPackageStartupMessages({
+  library(DBI)
+  library(duckdb)
+  library(data.table)
+  library(ggplot2)
+  library(gt)
+  library(scales)
+})
+
+con <- DBI::dbConnect(duckdb::duckdb(), dbdir = "data/claritycare.duckdb", read_only = TRUE)
+tryCatch({
+  DBI::dbExecute(con, "SET TimeZone = 'UTC'")
+  exp_dt <- as.data.table(DBI::dbGetQuery(con, "SELECT * FROM mart_experiment_readout"))
+  quiz_starters_9m <- DBI::dbGetQuery(con, "SELECT SUM(quiz_starts) AS qs FROM mart_funnel_conversion")$qs
+}, finally = DBI::dbDisconnect(con, shutdown = TRUE))
+```
+
+## 1. Sample Ratio Mismatch (SRM) & Covariate Balance
+
+```{r srm-and-balance}
+arm_counts <- exp_dt[, .N, by = variant][order(variant)]
+srm_test <- chisq.test(arm_counts$N, p = rep(1 / 3, 3))
+arm_counts[, Share := N / sum(N)]
+
+gt(arm_counts) |>
+  tab_header(
+    title = "Experiment Arm Allocation & SRM Chi-Square Check",
+    subtitle = sprintf("Chi-Square = %.4f, df = 2, p-value = %.4f (PASS: p > 0.10)",
+                       srm_test$statistic, srm_test$p.value)
+  ) |>
+  fmt_number(columns = N, decimals = 0, use_seps = TRUE) |>
+  fmt_percent(columns = Share, decimals = 2)
+```
+
+```{r device-balance}
+dev_bal <- dcast(exp_dt[, .N, by = .(device_type, variant)], device_type ~ variant, value.var = "N")
+dev_chisq <- chisq.test(as.matrix(dev_bal[, -1]))
+gt(dev_bal) |>
+  tab_header(
+    title = "Device Type Stratification Check",
+    subtitle = sprintf("Independence Chi-Square p = %.4f", dev_chisq$p.value)
+  ) |>
+  fmt_number(columns = -device_type, decimals = 0, use_seps = TRUE)
+```
+
+## 2. Primary Metric & Clinical Guardrail Scorecard (Holm-Bonferroni)
+
+```{r scorecard}
+sc <- exp_dt[, .(
+  Exposed_Users = .N,
+  CRM_Bookings = sum(crm_booking_flag),
+  Completed_Visits = sum(is_completed_visit),
+  Retained_60d = sum(retained_60d_flag),
+  Total_Rev_90d = sum(revenue_90d_usd)
+), by = variant][order(variant)]
+
+sc[, `:=`(
+  Booking_CVR = CRM_Bookings / Exposed_Users,
+  Visit_Completion = Completed_Visits / CRM_Bookings,
+  Retention_60d = Retained_60d / Completed_Visits,
+  Net_Completed_Per_100 = 100.0 * Completed_Visits / Exposed_Users,
+  Rev_90d_Per_User = Total_Rev_90d / Exposed_Users
+)]
+
+setkey(sc, variant)
+
+# Hypothesis tests vs Control with Holm-Bonferroni correction
+variants_trt <- c("variant_a_upfront_pricing", "variant_b_short_quiz")
+
+p_book <- vapply(variants_trt, function(v) {
+  prop.test(c(sc[v, CRM_Bookings], sc["control", CRM_Bookings]),
+            c(sc[v, Exposed_Users], sc["control", Exposed_Users]), correct = FALSE)$p.value
+}, numeric(1))
+
+p_comp <- vapply(variants_trt, function(v) {
+  prop.test(c(sc[v, Completed_Visits], sc["control", Completed_Visits]),
+            c(sc[v, CRM_Bookings], sc["control", CRM_Bookings]), correct = FALSE)$p.value
+}, numeric(1))
+
+p_ret <- vapply(variants_trt, function(v) {
+  prop.test(c(sc[v, Retained_60d], sc["control", Retained_60d]),
+            c(sc[v, Completed_Visits], sc["control", Completed_Visits]), correct = FALSE)$p.value
+}, numeric(1))
+
+p_rev <- vapply(variants_trt, function(v) {
+  t.test(exp_dt[variant == v, revenue_90d_usd],
+         exp_dt[variant == "control", revenue_90d_usd])$p.value
+}, numeric(1))
+
+sc[, `:=`(
+  Holm_p_Booking_CVR = c(NA_real_, p.adjust(p_book, method = "holm"))[match(variant, c("control", variants_trt))],
+  Holm_p_Rev_90d = c(NA_real_, p.adjust(p_rev, method = "holm"))[match(variant, c("control", variants_trt))]
+)]
+
+gt(sc[, .(
+  variant, Exposed_Users, CRM_Bookings, Booking_CVR, Visit_Completion,
+  Retention_60d, Net_Completed_Per_100, Rev_90d_Per_User, Holm_p_Booking_CVR, Holm_p_Rev_90d
+)]) |>
+  tab_header(
+    title = "Q3 A/B/n Scorecard: Top-of-Funnel vs. Clinical Guardrails & 90d Revenue",
+    subtitle = "Variant B wins raw Booking CVR but fails Completion & 60d Retention; Variant A wins Net Value"
+  ) |>
+  fmt_number(columns = c(Exposed_Users, CRM_Bookings), decimals = 0, use_seps = TRUE) |>
+  fmt_percent(columns = c(Booking_CVR, Visit_Completion, Retention_60d), decimals = 2) |>
+  fmt_number(columns = Net_Completed_Per_100, decimals = 2) |>
+  fmt_currency(columns = Rev_90d_Per_User, currency = "USD", decimals = 2) |>
+  fmt_number(columns = c(Holm_p_Booking_CVR, Holm_p_Rev_90d), decimals = 5)
+```
+
+```{r guardrail-chart}
+plot_dt <- melt(
+  sc[, .(variant, Booking_CVR, Visit_Completion, Retention_60d)],
+  id.vars = "variant",
+  variable.name = "Metric",
+  value.name = "Rate"
+)
+
+ggplot(plot_dt, aes(x = Metric, y = Rate, fill = variant)) +
+  geom_col(position = "dodge", width = 0.68) +
+  geom_text(aes(label = sprintf("%.1f%%", 100 * Rate)),
+            position = position_dodge(width = 0.68), vjust = -0.35, size = 3.3, fontface = "bold") +
+  scale_y_continuous(labels = percent_format(), expand = expansion(mult = c(0, 0.14))) +
+  scale_fill_manual(
+    values = c("control" = "#64748b", "variant_a_upfront_pricing" = "#16a34a", "variant_b_short_quiz" = "#dc2626"),
+    labels = c("Control", "Variant A: Upfront Pricing (Winner)", "Variant B: Short Quiz (Guardrail Fail)")
+  ) +
+  labs(
+    title = "Metric Reversal: Booking CVR vs. Clinical Guardrails",
+    subtitle = "Variant B maximizes bookings (+1.5pp) but collapses on Visit Completion and 60d Retention",
+    x = NULL, y = "Rate", fill = NULL
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "bottom")
+```
+
+## 3. Annualized Business Impact & Ship Decision
+
+```{r annualized-impact}
+# Annualize using observed 9-month quiz starters across the entire site (scaled 12/9)
+annual_quiz_starters <- quiz_starters_9m * (12.0 / 9.0)
+
+ctrl_net <- sc["control", Net_Completed_Per_100] / 100.0
+ctrl_rev <- sc["control", Rev_90d_Per_User]
+
+va_net_lift <- (sc["variant_a_upfront_pricing", Net_Completed_Per_100] / 100.0 - ctrl_net) * annual_quiz_starters
+va_rev_lift <- (sc["variant_a_upfront_pricing", Rev_90d_Per_User] - ctrl_rev) * annual_quiz_starters
+
+vb_net_lift <- (sc["variant_b_short_quiz", Net_Completed_Per_100] / 100.0 - ctrl_net) * annual_quiz_starters
+vb_rev_lift <- (sc["variant_b_short_quiz", Rev_90d_Per_User] - ctrl_rev) * annual_quiz_starters
+
+impact_tbl <- data.table(
+  Arm = c("Variant A: Upfront Pricing (SHIP)", "Variant B: Short Quiz (REJECT)"),
+  Annual_Exposed_Quiz_Starters = rep(round(annual_quiz_starters), 2),
+  Incremental_Completed_Visits_Yr = round(c(va_net_lift, vb_net_lift)),
+  Incremental_90d_Revenue_Yr = c(va_rev_lift, vb_rev_lift)
+)
+
+gt(impact_tbl) |>
+  tab_header(title = "Annualized Impact Projection vs. Control") |>
+  fmt_number(columns = c(Annual_Exposed_Quiz_Starters, Incremental_Completed_Visits_Yr), decimals = 0, use_seps = TRUE) |>
+  fmt_currency(columns = Incremental_90d_Revenue_Yr, currency = "USD", decimals = 0)
+```

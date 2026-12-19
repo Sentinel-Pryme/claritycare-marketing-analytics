@@ -1,0 +1,355 @@
+---
+author:
+  - name: "O.J OGINNI"
+    affiliation: "Analytics Engineering & Marketing Data Science"
+---
+
+---
+title: "ClarityCare Telehealth: Multi-Touch Attribution & Budget Optimization"
+subtitle: "1st-Order Absorbing Markov Chain, 39-Week Hill Saturation Modeling, and $250K/mo SLSQP Reallocation"
+author:
+  - name: "O.J OGINNI"
+    affiliation: "Analytics Engineering & Marketing Data Science"
+date: "2026-10-01"
+format:
+  html:
+    theme: cosmo
+    toc: true
+    toc-depth: 3
+    code-fold: true
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+## Executive Summary
+
+When paid spend doubled from **\$125K/mo** to **\$250K/mo**, Last-Touch attribution starved upper-funnel assist channels while ad managers pushed incremental dollars into saturated `meta_prospecting` campaigns. Using `int_attribution_paths`, `stg_touchpoints`, and `int_daily_channel_bridge`, this report:
+
+1.  Quantifies assist credit via a **1st-Order Absorbing Markov Chain Removal Effect** across all 9 channels.
+2.  Fits 39-week **Hill saturation curves** on full ISO weeks to measure Marginal CPA per paid channel.
+3.  Solves a constrained **`$250,000/mo` nonlinear optimization (`nloptr::slsqp`)** to maximize monthly completed first psychiatric visits.
+
+```{r setup}
+suppressPackageStartupMessages({
+  library(DBI)
+  library(duckdb)
+  library(data.table)
+  library(ggplot2)
+  library(gt)
+  library(nloptr)
+  library(scales)
+})
+
+con <- DBI::dbConnect(duckdb::duckdb(), dbdir = "data/claritycare.duckdb", read_only = TRUE)
+tryCatch({
+  DBI::dbExecute(con, "SET TimeZone = 'UTC'")
+  mta_dt <- as.data.table(DBI::dbGetQuery(con, "
+    SELECT
+      channel_clean,
+      SUM(w_last_touch) AS last_touch,
+      SUM(w_first_touch) AS first_touch,
+      SUM(w_linear) AS linear,
+      SUM(w_time_decay) AS time_decay
+    FROM int_attribution_paths
+    GROUP BY 1
+    ORDER BY last_touch DESC
+  "))
+  tp_dt <- as.data.table(DBI::dbGetQuery(con, "
+    SELECT
+      user_pseudo_id,
+      touchpoint_position,
+      channel_clean,
+      user_converted_flag,
+      total_touchpoints
+    FROM stg_touchpoints
+    ORDER BY user_pseudo_id, touchpoint_position
+  "))
+  wk_dt <- as.data.table(DBI::dbGetQuery(con, "
+    WITH full_weeks AS (
+      SELECT DATE_TRUNC('week', date) AS wk
+      FROM int_daily_channel_bridge
+      WHERE is_paid_channel
+      GROUP BY 1
+      HAVING COUNT(DISTINCT date) = 7
+    )
+    SELECT
+      DATE_TRUNC('week', b.date) AS wk,
+      b.channel_clean,
+      SUM(b.spend_usd) AS spend_usd,
+      SUM(b.crm_bookings) AS bookings,
+      SUM(b.completed_visits) AS completed_visits
+    FROM int_daily_channel_bridge b
+    JOIN full_weeks fw ON DATE_TRUNC('week', b.date) = fw.wk
+    WHERE b.is_paid_channel
+    GROUP BY 1, 2
+    ORDER BY 2, 1
+  "))
+  q3_ch <- as.data.table(DBI::dbGetQuery(con, "
+    SELECT
+      channel_clean,
+      SUM(spend_usd) AS q3_spend,
+      SUM(crm_bookings) AS q3_bookings,
+      SUM(completed_visits) AS q3_completed
+    FROM int_daily_channel_bridge
+    WHERE is_paid_channel AND quarter_label = 'Q3'
+    GROUP BY 1
+  "))
+}, finally = DBI::dbDisconnect(con, shutdown = TRUE))
+```
+
+## 1. Heuristic Multi-Touch Attribution vs. 1st-Order Markov Chain
+
+```{r mta-and-markov}
+channels <- sort(unique(tp_dt$channel_clean))
+transient_states <- c("(start)", channels)
+absorbing_states <- c("(conversion)", "(null)")
+all_states <- c(transient_states, absorbing_states)
+n_t <- length(transient_states)
+
+# Build vectorized transition pairs (from -> to)
+tp_dt[, next_ch := shift(channel_clean, type = "lead"), by = user_pseudo_id]
+tp_dt[, to_state := fifelse(
+  touchpoint_position < total_touchpoints,
+  next_ch,
+  fifelse(user_converted_flag == 1L, "(conversion)", "(null)")
+)]
+
+start_edges <- tp_dt[touchpoint_position == 1L, .(from_state = "(start)", to_state = channel_clean)]
+path_edges <- tp_dt[, .(from_state = channel_clean, to_state = to_state)]
+edges <- rbindlist(list(start_edges, path_edges))
+
+edge_counts <- edges[, .N, by = .(from_state, to_state)]
+P_full <- matrix(0.0, nrow = length(all_states), ncol = length(all_states),
+                 dimnames = list(all_states, all_states))
+idx_mat <- cbind(match(edge_counts$from_state, all_states), match(edge_counts$to_state, all_states))
+P_full[idx_mat] <- edge_counts$N
+P_full["(conversion)", "(conversion)"] <- 1.0
+P_full["(null)", "(null)"] <- 1.0
+row_sums <- rowSums(P_full)
+P_full <- P_full / row_sums
+
+solve_conv_prob <- function(P) {
+  Q <- P[transient_states, transient_states, drop = FALSE]
+  R <- P[transient_states, absorbing_states, drop = FALSE]
+  B <- solve(diag(n_t) - Q, R)
+  B["(start)", "(conversion)"]
+}
+
+p_base <- solve_conv_prob(P_full)
+removal_eff <- vapply(channels, function(ch) {
+  P_rem <- P_full
+  # Redirect all transitions out of removed channel directly to (null)
+  P_rem[ch, ] <- 0.0
+  P_rem[ch, "(null)"] <- 1.0
+  p_after <- solve_conv_prob(P_rem)
+  max(0.0, 1.0 - p_after / p_base)
+}, numeric(1))
+
+total_conv_users <- sum(mta_dt$last_touch)
+markov_dt <- data.table(
+  channel_clean = channels,
+  markov_removal_effect = removal_eff,
+  markov_chain = total_conv_users * (removal_eff / sum(removal_eff))
+)
+
+mta_cmp <- merge(mta_dt, markov_dt, by = "channel_clean")
+mta_cmp[, lift_vs_last_touch_pct := 100.0 * (markov_chain / last_touch - 1.0)]
+setorder(mta_cmp, -markov_chain)
+
+gt(mta_cmp) |>
+  tab_header(
+    title = "Attribution Credit Comparison: Heuristic Models vs. 1st-Order Markov Chain",
+    subtitle = sprintf("Baseline Markov Path Conversion Probability: %.2f%%", 100 * p_base)
+  ) |>
+  fmt_number(columns = c(last_touch, first_touch, linear, time_decay, markov_chain), decimals = 1, use_seps = TRUE) |>
+  fmt_number(columns = markov_removal_effect, decimals = 3) |>
+  fmt_number(columns = lift_vs_last_touch_pct, decimals = 1, pattern = "{x}%")
+```
+
+```{r mta-plot}
+mta_plot_dt <- melt(
+  mta_cmp[, .(channel_clean, last_touch, linear, time_decay, markov_chain)],
+  id.vars = "channel_clean",
+  variable.name = "Model",
+  value.name = "Attributed_Bookings"
+)
+ggplot(mta_plot_dt, aes(x = reorder(channel_clean, Attributed_Bookings), y = Attributed_Bookings, fill = Model)) +
+  geom_col(position = "dodge") +
+  coord_flip() +
+  scale_y_continuous(labels = comma) +
+  scale_fill_manual(
+    values = c("last_touch" = "#94a3b8", "linear" = "#3b82f6", "time_decay" = "#0284c7", "markov_chain" = "#0f766e"),
+    labels = c("Last-Touch", "Linear", "7d Time-Decay", "Markov Chain")
+  ) +
+  labs(
+    title = "Attributed CRM Bookings by Channel & Attribution Model",
+    subtitle = "Markov Chain surfaces upper-funnel assist value for TikTok Broad & Organic SEO",
+    x = NULL, y = "Attributed Bookings", fill = NULL
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "bottom")
+```
+
+## 2. 39-Week Hill Saturation Modeling & Marginal CPA
+
+```{r hill-fitting}
+q3_ch[, comp_rate := q3_completed / q3_bookings]
+# Exact 92-day Q3 conversion factor: 3 months = 92 days -> weeks/month = (92 / 3) / 7
+WEEKS_PER_MONTH <- (92.0 / 3.0) / 7.0
+q3_ch[, q3_mo_spend := q3_spend / 3.0]
+q3_ch[, q3_wk_spend := q3_mo_spend / WEEKS_PER_MONTH]
+
+hill_fn <- function(s, vmax, k, alpha) vmax * (s^alpha) / (k^alpha + s^alpha)
+marginal_booking_cpa <- function(s, vmax, k, alpha) {
+  num <- (k^alpha + s^alpha)^2
+  den <- vmax * alpha * (k^alpha) * (s^(alpha - 1.0))
+  num / den
+}
+
+paid_channels <- sort(unique(wk_dt$channel_clean))
+fit_list <- lapply(paid_channels, function(ch) {
+  sub <- wk_dt[channel_clean == ch]
+  s_arr <- sub$spend_usd
+  y_arr <- sub$bookings
+  fit <- optim(
+    par = c(max(y_arr) * 1.8, median(s_arr), 1.15),
+    fn = function(p) sum((y_arr - hill_fn(s_arr, p[1], p[2], p[3]))^2),
+    method = "L-BFGS-B",
+    lower = c(5.0, 400.0, 0.55),
+    upper = c(2500.0, 250000.0, 2.50),
+    control = list(parscale = c(100, 10000, 1), maxit = 3000)
+  )
+  p <- fit$par
+  y_hat <- hill_fn(s_arr, p[1], p[2], p[3])
+  r2 <- 1.0 - sum((y_arr - y_hat)^2) / sum((y_arr - mean(y_arr))^2)
+  q3_row <- q3_ch[channel_clean == ch]
+  s_q3 <- q3_row$q3_wk_spend
+  pred_bk_q3 <- hill_fn(s_q3, p[1], p[2], p[3])
+  avg_bk_cpa <- s_q3 / pred_bk_q3
+  marg_bk_cpa <- marginal_booking_cpa(s_q3, p[1], p[2], p[3])
+  marg_comp_cac <- marg_bk_cpa / q3_row$comp_rate
+  data.table(
+    channel_clean = ch,
+    V_max = p[1], K = p[2], alpha = p[3],
+    R2 = r2,
+    q3_mo_spend = q3_row$q3_mo_spend,
+    q3_wk_spend = s_q3,
+    comp_rate = q3_row$comp_rate,
+    q3_avg_booking_cpa = avg_bk_cpa,
+    q3_marginal_booking_cpa = marg_bk_cpa,
+    q3_marginal_completed_cac = marg_comp_cac,
+    q3_pred_mo_completed = pred_bk_q3 * WEEKS_PER_MONTH * q3_row$comp_rate
+  )
+})
+hill_summary <- rbindlist(fit_list)[order(-q3_marginal_booking_cpa)]
+
+gt(hill_summary[, .(
+  channel_clean, R2, q3_mo_spend, q3_avg_booking_cpa, q3_marginal_booking_cpa, q3_marginal_completed_cac
+)]) |>
+  tab_header(
+    title = "39-Week Hill Saturation Fit Diagnostics (Q3 Spend Operating Point)",
+    subtitle = "Meta Prospecting is deeply saturated while Search Non-Brand & Meta Retargeting retain headroom"
+  ) |>
+  fmt_number(columns = R2, decimals = 3) |>
+  fmt_currency(columns = c(q3_mo_spend, q3_avg_booking_cpa, q3_marginal_booking_cpa, q3_marginal_completed_cac), currency = "USD", decimals = 2)
+```
+
+```{r hill-curves-plot}
+grid_dt <- rbindlist(lapply(seq_len(nrow(hill_summary)), function(i) {
+  r <- hill_summary[i]
+  s_seq <- seq(500, max(r$q3_wk_spend * 2.1, 35000), length.out = 120)
+  data.table(
+    channel_clean = r$channel_clean,
+    weekly_spend = s_seq,
+    pred_completed = hill_fn(s_seq, r$V_max, r$K, r$alpha) * r$comp_rate,
+    q3_wk_spend = r$q3_wk_spend
+  )
+}))
+pts_dt <- hill_summary[, .(
+  channel_clean,
+  weekly_spend = q3_wk_spend,
+  pred_completed = q3_pred_mo_completed / WEEKS_PER_MONTH
+)]
+
+ggplot(grid_dt, aes(x = weekly_spend, y = pred_completed, color = channel_clean)) +
+  geom_line(linewidth = 1.1) +
+  geom_point(data = pts_dt, size = 3.2) +
+  scale_x_continuous(labels = dollar_format()) +
+  labs(
+    title = "Fitted Weekly Hill Response Curves (Dots = Q3 Average Weekly Spend)",
+    x = "Weekly Channel Spend (USD)", y = "Predicted Weekly Completed Visits", color = "Channel"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "bottom")
+```
+
+## 3. Constrained `$250,000/mo` Budget Optimization (`nloptr::slsqp`)
+
+```{r slsqp-opt}
+# Order consistently by channel_clean
+hill_ord <- copy(hill_summary)[order(channel_clean)]
+total_mo_budget <- 250000.0
+total_wk_budget <- total_mo_budget / WEEKS_PER_MONTH
+
+# Realistic guardrails: preserve >= $15K/mo TikTok assist floor, allow up to 2.5x scale on Search/Retargeting
+lb_mo <- pmax(0.50 * hill_ord$q3_mo_spend, ifelse(hill_ord$channel_clean == "tiktok_broad", 15000.0, 5000.0))
+ub_mo <- pmin(2.60 * hill_ord$q3_mo_spend, c(16000.0, 38000.0, 110000.0, 150000.0, 65000.0, 35000.0))
+# Names check: bing_search, google_search_brand, google_search_nonbrand, meta_prospecting, meta_retargeting, tiktok_broad
+lb_wk <- lb_mo / WEEKS_PER_MONTH
+ub_wk <- ub_mo / WEEKS_PER_MONTH
+
+eval_f <- function(x) {
+  comp <- sum(hill_ord$comp_rate * hill_fn(x, hill_ord$V_max, hill_ord$K, hill_ord$alpha))
+  -comp
+}
+eval_g_ineq <- function(x) {
+  sum(x) - total_wk_budget
+}
+
+res <- nloptr::slsqp(
+  x0 = hill_ord$q3_wk_spend,
+  fn = eval_f,
+  lower = lb_wk,
+  upper = ub_wk,
+  hin = function(x) total_wk_budget - sum(x),
+  control = list(xtol_rel = 1e-8, maxeval = 2000)
+)
+
+opt_wk <- res$par
+opt_mo <- opt_wk * WEEKS_PER_MONTH
+opt_mo <- opt_mo * (total_mo_budget / sum(opt_mo))
+opt_wk <- opt_mo / WEEKS_PER_MONTH
+
+opt_completed_mo <- hill_fn(opt_wk, hill_ord$V_max, hill_ord$K, hill_ord$alpha) * WEEKS_PER_MONTH * hill_ord$comp_rate
+opt_marg_bk_cpa <- marginal_booking_cpa(opt_wk, hill_ord$V_max, hill_ord$K, hill_ord$alpha)
+
+alloc_tbl <- data.table(
+  Channel = hill_ord$channel_clean,
+  Q3_Baseline_Mo = hill_ord$q3_mo_spend,
+  Optimal_Plan_Mo = opt_mo,
+  Monthly_Shift = opt_mo - hill_ord$q3_mo_spend,
+  Baseline_Completed_Mo = hill_ord$q3_pred_mo_completed,
+  Optimal_Completed_Mo = opt_completed_mo,
+  Optimal_Marg_Book_CPA = opt_marg_bk_cpa
+)[order(-Optimal_Plan_Mo)]
+
+tot_base_comp <- sum(alloc_tbl$Baseline_Completed_Mo)
+tot_opt_comp <- sum(alloc_tbl$Optimal_Completed_Mo)
+base_cac <- total_mo_budget / tot_base_comp
+opt_cac <- total_mo_budget / tot_opt_comp
+
+gt(alloc_tbl) |>
+  tab_header(
+    title = "Constrained $250,000/mo Budget Reallocation Plan (nloptr::slsqp)",
+    subtitle = sprintf(
+      "Projected Completed Patients/mo: %.1f -> %.1f (+%.1f / +%.1f%%) | Paid CAC: $%.2f -> $%.2f (%.1f%%)",
+      tot_base_comp, tot_opt_comp, tot_opt_comp - tot_base_comp,
+      100 * (tot_opt_comp / tot_base_comp - 1),
+      base_cac, opt_cac, 100 * (opt_cac / base_cac - 1)
+    )
+  ) |>
+  fmt_currency(columns = c(Q3_Baseline_Mo, Optimal_Plan_Mo, Monthly_Shift, Optimal_Marg_Book_CPA), currency = "USD", decimals = 0) |>
+  fmt_number(columns = c(Baseline_Completed_Mo, Optimal_Completed_Mo), decimals = 1)
+```
